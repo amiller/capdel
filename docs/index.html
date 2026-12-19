@@ -271,7 +271,7 @@
         <div class="ticket"><div class="h"><span class="t">fs</span><span class="m">list · read · write · stat</span></div><p>Read or write inside <em>one directory</em>. Nothing above the root, only the ops you named.</p></div>
         <div class="ticket"><div class="h"><span class="t">exec</span><span class="m">argv prefixes</span></div><p>Run <em>allowlisted commands</em> — argv prefixes only. No shell, no substitution, no surprises.</p></div>
         <div class="ticket"><div class="h"><span class="t">net</span><span class="m">host:port</span></div><p>One brokered <em>TCP connect</em> to an allowlisted host and port. No open socket is ever handed out.</p></div>
-        <div class="ticket"><div class="h"><span class="t">llm</span><span class="m">models · max-tokens</span></div><p>Call a shared model key the <em>broker injects</em>. The holder sends messages and never sees the key.</p></div>
+        <div class="ticket"><div class="h"><span class="t">secret</span><span class="m">destination · inject · json fields</span></div><p>Use a vaulted API key the <em>broker injects</em> into requests to one host. The holder never sees the key.</p></div>
       </div>
     </div>
   </section>

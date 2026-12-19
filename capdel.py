@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """capdel — broker for dynamic capability delegation to agents. See SPEC.md."""
-import argparse, base64, contextlib, ctypes, fcntl, hashlib, hmac, json, os, platform, re, secrets, signal, socket, ssl, subprocess, sys, threading, time
+import argparse, base64, contextlib, ctypes, fcntl, hashlib, hmac, http.client, json, os, platform, re, secrets, signal, socket, ssl, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -364,11 +364,6 @@ def validate_constraints(type_, c):
         if not allow or not all(isinstance(a, list) and len(a) == 2 and isinstance(a[0], str)
                                 and isinstance(a[1], int) and a[1] >= 0 for a in allow):
             raise Denied("net 'allow' must be a non-empty list of [host, port] (port int, 0=any)")
-    elif type_ == "llm":
-        if not c.get("models") or not all(isinstance(m, str) for m in c["models"]):
-            raise Denied("llm 'models' must be a non-empty list of model-name strings")
-        if "max_tokens" in c and not (isinstance(c["max_tokens"], int) and c["max_tokens"] > 0):
-            raise Denied("llm 'max_tokens' must be a positive int")
     elif type_ == "secret":
         dests = c.get("destinations")
         if not dests or not all(isinstance(d, list) and len(d) == 2 and isinstance(d[0], str)
@@ -382,6 +377,20 @@ def validate_constraints(type_, c):
             raise Denied("secret 'max_bytes' must be a positive int")
         if "timeout_s" in c and not (isinstance(c["timeout_s"], int) and c["timeout_s"] > 0):
             raise Denied("secret 'timeout_s' must be a positive int")
+        if "http" in c and not isinstance(c["http"], bool):
+            raise Denied("secret 'http' must be a boolean")
+        if c.get("http"):
+            if len(dests) != 1 or not dests[0][1]:
+                raise Denied("secret http mode needs exactly one destination with an explicit port")
+            if not re.fullmatch(r"[A-Za-z0-9-]+: [^\r\n]*", c["inject"]):
+                raise Denied("secret http 'inject' must be one header line 'Name: value' containing {{secret}}")
+        ja, jm = c.get("json_allow", {}), c.get("json_max", {})
+        if not (isinstance(ja, dict) and all(isinstance(v, list) and v for v in ja.values())):
+            raise Denied("secret 'json_allow' must map field -> non-empty list of allowed values")
+        if not (isinstance(jm, dict) and all(type(v) is int and v > 0 for v in jm.values())):
+            raise Denied("secret 'json_max' must map field -> positive int")
+        if (ja or jm) and not c.get("http"):
+            raise Denied("secret 'json_allow'/'json_max' need http mode")
     else:
         raise Denied(f"unknown capability type {type_!r}")
 
@@ -422,13 +431,6 @@ def check_subset(type_, child, parent_cap):
             raise Denied("max_bytes exceeds parent's")
         if child.get("timeout_s", DEF_TIMEOUT) > p.get("timeout_s", DEF_TIMEOUT):
             raise Denied("timeout_s exceeds parent's")
-    elif type_ == "llm":
-        extra = set(child["models"]) - set(p["models"])
-        if extra: raise Denied(f"models {sorted(extra)} exceed parent models {p['models']}")
-        if child.get("max_tokens", 1 << 30) > p.get("max_tokens", 1 << 30):
-            raise Denied("max_tokens exceeds parent's")
-        if child.get("base_url", p.get("base_url")) != p.get("base_url"):
-            raise Denied("base_url may not differ from parent's")
     else:  # secret (validate_constraints already rejected anything unknown before we get here)
         _check_secret_subset(child, p)
 
@@ -446,6 +448,15 @@ def _check_secret_subset(child, p):
         raise Denied("max_bytes exceeds parent's")
     if child.get("timeout_s", DEF_TIMEOUT) > p.get("timeout_s", DEF_TIMEOUT):
         raise Denied("timeout_s exceeds parent's")
+    if child.get("http", False) != p.get("http", False):
+        raise Denied("http mode may not differ from parent's")
+    ca, cm = child.get("json_allow", {}), child.get("json_max", {})
+    for k, vs in p.get("json_allow", {}).items():
+        if k not in ca or any(v not in vs for v in ca[k]):
+            raise Denied(f"json_allow[{k!r}] may only be narrowed")
+    for k, mx in p.get("json_max", {}).items():
+        if k not in cm or cm[k] > mx:
+            raise Denied(f"json_max[{k!r}] may only be narrowed")
 
 
 def validate_closes_on(events):
@@ -823,37 +834,6 @@ def net_invoke(cap, body):
             "truncated": total >= max_bytes}
 
 
-def llm_invoke(cap, body):
-    # Wrap a shared LLM key: the broker holds it (env CAPDEL_LLM_KEY) and INJECTS it into the
-    # outbound request. The holder sends only {op:"chat", model, messages} and never sees the key.
-    import urllib.request, urllib.error
-    c = cap["constraints"]
-    if body.get("op") != "chat":
-        raise Denied(f"op {body.get('op')!r} not supported; llm op is 'chat'")
-    key = os.environ.get("CAPDEL_LLM_KEY")
-    if not key:
-        raise Denied("broker has no CAPDEL_LLM_KEY configured — cannot exercise an llm cap")
-    model = body.get("model") or c["models"][0]
-    if model not in c["models"]:
-        raise Denied(f"model {model!r} not in allowed models {c['models']}")
-    if not isinstance(body.get("messages"), list) or not body["messages"]:
-        raise Denied("'messages' must be a non-empty list")
-    base = c.get("base_url") or os.environ.get("CAPDEL_LLM_BASE_URL") or "https://api.z.ai/api/coding/paas/v4"
-    payload = {"model": model, "messages": body["messages"], "temperature": body.get("temperature", 0)}
-    cap_max, req_max = c.get("max_tokens"), body.get("max_tokens")
-    if cap_max or req_max:
-        payload["max_tokens"] = min(req_max or cap_max, cap_max or req_max)
-    req = urllib.request.Request(base.rstrip("/") + "/chat/completions",
-                                 data=json.dumps(payload).encode(),
-                                 headers={"content-type": "application/json", "authorization": f"Bearer {key}"},
-                                 method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=c.get("timeout_s", 60)) as r:
-            return json.loads(r.read())
-    except urllib.error.HTTPError as e:
-        raise Denied(f"llm upstream {e.code}: {e.read()[:200].decode(errors='replace')}")
-
-
 def secret_invoke(cap, body):
     # The credential cap (issue #19). The broker holds the key in an encrypted vault and INJECTS
     # it into the outbound bytes AFTER the relay boundary; the holder sends only {op:"connect",
@@ -862,6 +842,8 @@ def secret_invoke(cap, body):
     if body.get("op") != "connect":
         raise Denied(f"op {body.get('op')!r} not supported; the only secret op is 'connect' "
                      f"(the broker injects the vaulted key — there is deliberately no op that returns it)")
+    if c.get("http"):
+        raise Denied("http-mode secret cap: use /caps/<id>/proxy/<path> (its inject is a header line, not a raw request)")
     host, port = body["host"], int(body["port"])
     if not any(ph == host and (pp == 0 or pp == port) for ph, pp in c["destinations"]):
         raise Denied(f"[{host}, {port}] not in allowed destinations {c['destinations']}")
@@ -895,6 +877,41 @@ def secret_invoke(cap, body):
             "truncated": total >= max_bytes}
 
 
+PROXY_DROP = {"authorization", "host", "content-length", "connection", "transfer-encoding", "keep-alive",
+              "x-capdel-public-base", "capdel-signature", "capdel-nonce", "capdel-timestamp"}
+
+
+def secret_proxy(cap, method, path, headers, raw):
+    # http mode: forward one request to the cap's single destination, the client's auth headers
+    # replaced by the `inject` header line with {{secret}} substituted from the vault.
+    c = cap["constraints"]
+    if not c.get("http"):
+        raise Denied("secret cap is not in http mode (vault it with --http)")
+    if raw and (c.get("json_allow") or c.get("json_max")):
+        body = json.loads(raw)
+        if not isinstance(body, dict):
+            raise Denied("request body must be a JSON object (cap has json_allow/json_max)")
+        for k, vs in c.get("json_allow", {}).items():
+            if body.get(k) not in vs:
+                raise Denied(f"body field {k!r}={body.get(k)!r} not in allowed {vs}")
+        for k, mx in c.get("json_max", {}).items():
+            if type(body.get(k)) not in (int, float) or body[k] > mx:
+                raise Denied(f"body field {k!r}={body.get(k)!r} must be a number <= {mx}")
+        raw = json.dumps(body).encode()    # forward what was checked (no duplicate-key ambiguity)
+    host, port = c["destinations"][0]
+    name, _, val = c["inject"].partition(": ")
+    hdrs = {k: v for k, v in headers.items() if k.lower() not in PROXY_DROP and k.lower() != name.lower()}
+    hdrs[name] = val.replace("{{secret}}", vault_load(cap["secret_ref"]))
+    t = c.get("timeout_s", DEF_TIMEOUT)
+    conn = (http.client.HTTPSConnection(host, port, timeout=t, context=ssl.create_default_context())
+            if c.get("tls", True) else http.client.HTTPConnection(host, port, timeout=t))
+    try:
+        conn.request(method, path, body=raw or None, headers=hdrs)
+        return conn, conn.getresponse()
+    except BaseException:
+        conn.close(); raise
+
+
 def describe(cap, base):
     c, cpath = cap["constraints"], f"/caps/{cap['id']}"
     if cap.get("pop"):  # PoP cap: `how` bootstraps the capdel-sign helper (no Bearer on the wire)
@@ -905,9 +922,9 @@ def describe(cap, base):
         elif cap["type"] == "exec":
             ex = [f"./capdel-sign POST {cpath}/invoke '{{\"op\":\"run\",\"argv\":[\"ls\"]}}'",
                   'op: {"op":"run","argv":[…],"cwd"?:…,"stdin"?:…}']
-        elif cap["type"] == "llm":
-            ex = [f"./capdel-sign POST {cpath}/invoke '{{\"op\":\"chat\",\"model\":\"{(c.get('models') or ['MODEL'])[0]}\",\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}]}}'",
-                  'op: {"op":"chat","model":…,"messages":[…],"max_tokens"?:…} (broker injects the shared key)']
+        elif cap["type"] == "secret" and c.get("http"):
+            ex = [f"./capdel-sign GET {cpath}/proxy/<path> ''",
+                  f"any method on {cpath}/proxy/<path> is forwarded to the cap's destination with the vaulted credential header added"]
         elif cap["type"] == "secret":
             d = c["destinations"][0] if c.get("destinations") else ["HOST", 0]
             ex = [f"./capdel-sign POST {cpath}/invoke '{{\"op\":\"connect\",\"host\":\"{d[0]}\",\"port\":{d[1]}}}'",
@@ -941,9 +958,13 @@ def describe(cap, base):
                      'op: {"op":"run","argv":[…],"cwd"?:…,"stdin"?:…}'],
             "net": [f"curl -s -H 'Authorization: Bearer $CAPDEL_TOKEN' -d '{{\"op\":\"connect\",\"host\":\"{dest[0]}\",\"port\":{dest[1]}}}' {base}/caps/{cap['id']}/invoke",
                     'op: {"op":"connect","host":…,"port":…,"send"?:<base64>} → {recv:<base64>,bytes,truncated}; send a request with Connection: close so the peer closes'],
-            "llm": [f"curl -s -H 'Authorization: Bearer $CAPDEL_TOKEN' -d '{{\"op\":\"chat\",\"model\":\"{(c.get('models') or ['MODEL'])[0]}\",\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}]}}' {base}/caps/{cap['id']}/invoke",
-                    f"you may call models {c.get('models', [])} (the broker injects the shared key; you never see it). op: {{\"op\":\"chat\",\"model\":…,\"messages\":[…],\"max_tokens\"?:…}} → OpenAI-shaped completion"],
             "secret": [
+                f"curl -s -H 'Authorization: Bearer $CAPDEL_TOKEN' {base}/caps/{cap['id']}/proxy/<path>",
+                f"any method on /proxy/<path> is forwarded to {'https' if c.get('tls', True) else 'http'}://{dest[0]}:{dest[1]}/<path>; "
+                "the broker replaces your Authorization with the vaulted credential header (redacted as {{secret}}): " + c.get("inject", "")
+                + (f"; JSON bodies must carry json_allow {c['json_allow']}" if c.get("json_allow") else "")
+                + (f"; JSON bodies must carry json_max {c['json_max']}" if c.get("json_max") else ""),
+            ] if c.get("http") else [
                 f"curl -s -H 'Authorization: Bearer $CAPDEL_TOKEN' -d '{{\"op\":\"connect\",\"host\":\"{dest[0]}\",\"port\":{dest[1]}}}' {base}/caps/{cap['id']}/invoke",
                 "the broker injects the vaulted credential per the template below; you NEVER see the value. "
                 'op: {"op":"connect","host":…,"port":…,"send"?:<base64 body>} → {"recv":<base64>,"bytes":N,"truncated":bool}. '
@@ -1013,7 +1034,57 @@ class Handler(BaseHTTPRequestHandler):
     def _owner_ok(self):
         return bool(OWNER_SECRET) and hmac.compare_digest(self._token().encode(), OWNER_SECRET.encode())
 
+    def _proxy(self):
+        m = re.fullmatch(r"/caps/([\w-]+)/proxy(/.*)", self.path)
+        if not m:
+            return self._json(404, {"error": "no such route"})
+        cid, upath = m.groups()
+        if "chunked" in self.headers.get("Transfer-Encoding", ""):
+            return self._json(400, {"error": "chunked request bodies are not supported; send Content-Length"})
+        n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(n) if n else b""
+        a = {"event": "invoke", "cap": cid, "op": "proxy", "arg": f"{self.command} {upath}"}
+        try:
+            cap = self._authn(cid, self.command, raw)
+            if not cap:
+                return self._json(401, {"error": "unknown capability or failed PoP/bearer auth"})
+            if cap["type"] != "secret":
+                raise Denied("proxy is only for secret caps in http mode")
+            check_live(cap)
+            conn, r = secret_proxy(cap, self.command, upath, self.headers, raw)
+        except Denied as e:
+            audit(**a, decision="deny", violated=str(e))
+            return self._json(403, {"error": "denied", "violated": str(e)})
+        except (KeyError, ValueError, TypeError) as e:
+            return self._json(400, {"error": f"bad request: {e!r}"})
+        except TimeoutError:
+            return self._json(408, {"error": "upstream timed out"})
+        except (OSError, http.client.HTTPException) as e:
+            return self._json(502, {"error": f"connection failed: {e!r}"})
+        record_last_used(cid)
+        c = cap["constraints"]
+        mb, total = c.get("max_bytes", DEF_MAX_BYTES), 0
+        try:
+            self.send_response(r.status, r.reason)
+            for k, v in r.getheaders():
+                if k.lower() not in ("transfer-encoding", "connection", "keep-alive", "server", "date"):
+                    self.send_header(k, v)
+            self.end_headers()
+            while total < mb:            # HTTP/1.0 close-delimited: each upstream read is written through as it arrives
+                b = r.read1(min(65536, mb - total))
+                if not b:
+                    break
+                self.wfile.write(b); total += len(b)
+        finally:
+            conn.close()
+            h, p = c["destinations"][0]
+            audit(**a, decision="allow", dest=f"{h}:{p}", status=r.status, bytes=total, truncated=total >= mb)
+
+    do_PUT = do_PATCH = do_DELETE = _proxy
+
     def do_GET(self):
+        if re.match(r"/caps/[\w-]+/proxy/", self.path):
+            return self._proxy()
         path = self.path.split("?", 1)[0]
         if path == "/capdel-sign":
             return self._text(SIGN_HELPER)                 # public: the agent-side signer source
@@ -1070,6 +1141,8 @@ class Handler(BaseHTTPRequestHandler):
         self._json(404, {"error": "no such route"})
 
     def do_POST(self):
+        if re.match(r"/caps/[\w-]+/proxy/", self.path):
+            return self._proxy()
         path = self.path.split("?", 1)[0]
         m = re.fullmatch(r"/_requests/([\w-]+)/(approve|deny)", path)
         if m:
@@ -1142,7 +1215,7 @@ class Handler(BaseHTTPRequestHandler):
             check_live(cap)
             if action == "invoke":
                 result = {"fs": fs_invoke, "exec": exec_invoke, "net": net_invoke,
-                          "llm": llm_invoke, "secret": secret_invoke}[cap["type"]](cap, body)
+                          "secret": secret_invoke}[cap["type"]](cap, body)
                 record_last_used(cap["id"])   # locked + re-load freshest; a stale save here un-revokes (#16)
                 a = {"event": "invoke", "cap": cap["id"], "op": body.get("op"),
                      "arg": body.get("path") or body.get("argv") or body.get("host"), "decision": "allow"}
@@ -1205,12 +1278,9 @@ def fmt_constraints(cap):
         return f"fs {','.join(c['ops'])} {c['root']}"
     if cap["type"] == "exec":
         return f"exec [{' | '.join(' '.join(a) for a in c['allow'])}] cwd={c['cwd_root']}"
-    if cap["type"] == "llm":
-        mt = f" ≤{c['max_tokens']}tok" if c.get("max_tokens") else ""
-        return f"llm [{','.join(c['models'])}]{mt}"
     if cap["type"] == "secret":
         dests = ', '.join(f"{h}:{p if p else '*'}" for h, p in c["destinations"])
-        return f"secret [{dests}] tls={'on' if c.get('tls', True) else 'off'}"
+        return f"secret [{dests}] tls={'on' if c.get('tls', True) else 'off'}{' http' if c.get('http') else ''}"
     dests = ', '.join(f"{h}:{p if p else '*'}" for h, p in c["allow"])
     return f"net [{dests}]"
 
@@ -1282,14 +1352,9 @@ def cmd_mint(a):
         if a.cpu_quota_us: constraints["cpu_quota_us"] = a.cpu_quota_us
         if a.memory_max_bytes: constraints["memory_max_bytes"] = a.memory_max_bytes
         if a.disk_max_bps: constraints["disk_max_bps"] = a.disk_max_bps
-    elif a.type == "net":
+    else:  # net
         constraints = {"allow": [parse_dest(al) for al in a.allow]}
         if a.max_bytes: constraints["max_bytes"] = a.max_bytes
-        if a.timeout: constraints["timeout_s"] = a.timeout
-    else:  # llm
-        constraints = {"models": [m for al in a.models for m in al.split(",")]}
-        if a.base_url: constraints["base_url"] = a.base_url
-        if a.max_tokens: constraints["max_tokens"] = a.max_tokens
         if a.timeout: constraints["timeout_s"] = a.timeout
     cap, token = mint(a.type, constraints, a.name, parse_ttl(a.ttl), pop=a.pop, closes_on=a.closes_on)
     print(f"id={cap['id']}\ntoken={token}\nexpires_at={cap['expires_at']}")
@@ -1312,9 +1377,14 @@ def cmd_vault(a):
                    "inject": decode_escapes(a.inject), "tls": not a.no_tls}
     if a.max_bytes: constraints["max_bytes"] = a.max_bytes
     if a.timeout: constraints["timeout_s"] = a.timeout
+    if a.http: constraints["http"] = True
+    if a.json_allow: constraints["json_allow"] = {k: v.split(",") for k, _, v in (j.partition("=") for j in a.json_allow)}
+    if a.json_max: constraints["json_max"] = {k: int(v) for k, _, v in (j.partition("=") for j in a.json_max)}
     value = sys.stdin.read().rstrip("\r\n")
     if not value:
         raise SystemExit("no secret read on stdin — pipe it: printf 'sk-...' | capdel vault --name … --allow … --inject …")
+    if a.http and not re.fullmatch(r"[\x20-\x7e]+", value):
+        raise SystemExit("an --http secret goes into a header: it must be one line of printable ASCII")
     cap, token = mint("secret", constraints, a.name, parse_ttl(a.ttl), pop=not a.no_pop)
     vault_store(cap["secret_ref"], value)   # secret_ref == cap['id'] for a root (set in mint)
     print(f"id={cap['id']}\ntoken={token}\nexpires_at={cap['expires_at']}\n"
@@ -1484,7 +1554,7 @@ def main():
     s.add_argument("--secret", default=os.environ.get("CAPDEL_RELAY_SECRET"))
     s.set_defaults(f=cmd_tunnel)
     s = sub.add_parser("mint")
-    s.add_argument("type", choices=["fs", "exec", "net", "llm"])
+    s.add_argument("type", choices=["fs", "exec", "net"])
     s.add_argument("--root"); s.add_argument("--ops", default="list,read"); s.add_argument("--max-bytes", type=int, dest="max_bytes")
     s.add_argument("--allow", action="append", default=[]); s.add_argument("--cwd-root", dest="cwd_root"); s.add_argument("--timeout", type=int)
     s.add_argument("--deny-syscall", action="append", default=[], dest="deny_syscall")
@@ -1492,9 +1562,6 @@ def main():
     s.add_argument("--memory-max-bytes", type=int, dest="memory_max_bytes")
     s.add_argument("--disk-max-bps", type=int, dest="disk_max_bps",
                    help="exec: cap disk I/O at N bytes/s (read and write) on the whole disk backing cwd_root, via cgroup-v2 io.max")
-    s.add_argument("--models", action="append", default=[], help="llm: allowed model name(s), repeatable or comma-sep")
-    s.add_argument("--base-url", dest="base_url", help="llm: OpenAI-compatible base (default z.ai coding paas)")
-    s.add_argument("--max-tokens", type=int, dest="max_tokens", help="llm: cap max_tokens per call")
     s.add_argument("--ttl", default="4h"); s.add_argument("--name", default="root grant")
     s.add_argument("--pop", action="store_true", help="mint a PoP cap: token is an HMAC key that never re-crosses the wire")
     s.add_argument("--closes-on", dest="closes_on", action="append", default=[],
@@ -1510,8 +1577,14 @@ def main():
     s.add_argument("--no-tls", action="store_true", help="dial raw TCP instead of TLS (default TLS, system CA, SNI=host)")
     s.add_argument("--no-pop", action="store_true", help="mint as a bearer cap (default: PoP — a leaked token ≠ a spent key)")
     s.add_argument("--ttl", default="4h")
-    s.add_argument("--max-bytes", type=int, dest="max_bytes", help="cap on relayed reply bytes per connect")
-    s.add_argument("--timeout", type=int, help="connect/relay timeout in seconds")
+    s.add_argument("--max-bytes", type=int, dest="max_bytes", help="cap on relayed reply bytes per connect / proxied response")
+    s.add_argument("--timeout", type=int, help="connect timeout, and per-read timeout while relaying, in seconds")
+    s.add_argument("--http", action="store_true",
+                   help="http mode: serve /caps/<id>/proxy/<path> to the single --allow destination; --inject is one header line, e.g. 'Authorization: Bearer {{secret}}'")
+    s.add_argument("--json-allow", dest="json_allow", action="append", default=[],
+                   help="http: FIELD=v1,v2 — JSON request bodies must set top-level FIELD to one of these (repeatable)")
+    s.add_argument("--json-max", dest="json_max", action="append", default=[],
+                   help="http: FIELD=N — JSON request bodies must set numeric top-level FIELD <= N (repeatable)")
     s.set_defaults(f=cmd_vault)
     s = sub.add_parser("tree"); s.set_defaults(f=cmd_tree)
     s = sub.add_parser("requests"); s.set_defaults(f=cmd_requests)

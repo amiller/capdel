@@ -147,17 +147,9 @@ non-answer to "just give it SOCKS5 back": a raw proxy is ambient L4 authority ov
 the whole home vantage; a `net` capability is a per-destination, per-connection,
 revocable grant shaped exactly like `fs` paths and `exec` argv.
 
-**`llm`** — scoped use of a broker-held LLM API key (OpenAI-compatible chat/completions).
-The broker holds `CAPDEL_LLM_KEY` in its environment and injects it into the outbound
-request; the holder sends only `{op:"chat", model, messages}` and never sees the key.
-Attenuation narrows the allowed `models` and `max_tokens`; `base_url` may not differ from
-the parent's. This is the narrow, single-protocol sibling of `secret` (below): one canned
-HTTP shape, one key from the broker env. It exists so a fleet of agents can share one
-billing key without any of them ever holding the string.
-
 **`secret`** — a vaulted credential the broker injects into outbound bytes (the
 terminal-agent analog of oauth3's browser cookie-vault; capdel as a powerbox for CLI
-secrets). `fs | exec | net | llm` all scope access to things the broker's machine *has*;
+secrets). `fs | exec | net` all scope access to things the broker's machine *has*;
 `secret` covers the one thing SPEC §1 names first — a credential the remote agent "holds
 the whole of, not the narrow slice." You paste it once, capdel vaults it (encrypted at
 rest, keyed by a master key under `$CAPDEL_HOME/secrets/`), and it is *used* broker-side
@@ -191,7 +183,24 @@ belt-and-suspenders against offline disk reads, not a strong bound against the h
 process. `secret` caps therefore default to PoP (`--pop`) so a leaked token ≠ a spent key
 once one could transit the public relay (§3.7).
 
-The five types are deliberately *deny-by-default and prefix-shaped*: the subset
+**`secret` in http mode** (`"http": true`). The cap has exactly one destination with an
+explicit port, and `inject` is one header line (`"Authorization: Bearer {{secret}}"`).
+Instead of `connect` (refused on http caps), the holder sends any HTTP request to
+`/caps/<id>/proxy/<path>`, authenticated like every other cap route. The broker forwards
+it to `https://<host>:<port>/<path>` (plain http if `tls: false`) with the client's
+`Authorization`, the inject header name, `Host` and `Capdel-*` headers removed and the
+rendered inject header added, and streams the response back (status and headers, body
+written through as each upstream read returns, so SSE works). `timeout_s` bounds the
+connect and each read; `max_bytes` bounds the relayed response body, after which the
+connection is closed (a client that got a `Content-Length` sees a short read). Optional
+body constraints apply to requests with a non-empty body, which must then be a JSON object:
+`json_allow: {"model": ["a","b"]}` requires each named top-level field to be present with
+one of the listed values, and `json_max: {"max_tokens": 32768}` requires each named field
+to be present and a number at most the limit. Over-limit is refused, never clamped. An
+OpenAI-compatible client uses one as its provider with `base_url = <broker>/caps/<id>/proxy/v1`
+and `apiKey = <capdel token>` (a bearer cap: vault with `--no-pop`).
+
+The four types are deliberately *deny-by-default and prefix-shaped*: the subset
 relation needed for attenuation (3.2) is decidable by inspection.
 
 ### 3.2 Attenuation rules
@@ -207,12 +216,12 @@ calls, no LLM in the loop at enforcement time.
 - net: every `child.allow` entry `(h, p)` must be covered by some parent entry
   `(h, p')` where `h` is identical and `p' == 0` (parent allows any port) or
   `p' == p`; `child.max_bytes ≤ parent.max_bytes`, `child.timeout_s ≤`.
-- llm: `child.models ⊆ parent.models`; `child.max_tokens ≤ parent.max_tokens`;
-  `child.base_url` must equal `parent.base_url`.
 - secret: every `child.destinations` entry `(h, p)` must be covered by some parent entry
   (same net rule); `child.inject` must be byte-equal to `parent.inject` (you may narrow
   WHERE the key is used, never HOW); `child.tls == parent.tls`;
-  `child.max_bytes ≤`, `child.timeout_s ≤`. A child inherits the parent's `secret_ref`
+  `child.max_bytes ≤`, `child.timeout_s ≤`; `child.http == parent.http`; every parent
+  `json_allow` field is present in the child with a subset of values, and every parent
+  `json_max` field is present with a limit `≤` the parent's. A child inherits the parent's `secret_ref`
   (same vaulted key) — attenuation never re-pastes the value.
 - all: `child.expires_at ≤ parent.expires_at`; same `type`.
 
@@ -410,6 +419,7 @@ POST /caps/<id>/invoke      Bearer <token>   {"op": …, …}         → result
 POST /caps/<id>/attenuate   Bearer <token>   {"constraints":…, "name":…, "ttl_s":…} → {id, token}
 POST /caps/<id>/escalate    Bearer <token>   {"want":…, "reason":…}                → {request_id}
 GET  /caps/<id>             Bearer <token>                        → self-description + how
+ANY  /caps/<id>/proxy/<path> Bearer <token>   (any body)          → upstream response, streamed (secret caps in http mode)
 GET  /whoami                Bearer <token>                        → self-description (token-keyed; for holders whose env is only URL+token, SPEC 3.8)
 GET  /requests/<rid>        Bearer <token of requesting cap>      → status [+ token]
 GET  /_api/version                                                → {server, commit, pop_mode, schemes} (commit = CAPDEL_COMMIT env, else git)
@@ -424,8 +434,7 @@ fs invoke ops: `{"op":"list","path"}`, `{"op":"read","path"}`, `{"op":"write","p
 `{code, stdout, stderr, truncated}`. net invoke:
 `{"op":"connect","host":…,"port":…,"send"?:<base64>}` → `{recv:<base64>, bytes, truncated}`
 — one brokered TCP connection to an allowed `(host, port)`, optional bytes sent, reply
-relayed back up to `max_bytes`, then closed. llm invoke: `{"op":"chat","model":…,"messages":[…],"max_tokens"?}`
-→ OpenAI-shaped completion (broker injects `CAPDEL_LLM_KEY`; holder never sees it). secret
+relayed back up to `max_bytes`, then closed. secret
 invoke: `{"op":"connect","host":…,"port":…,"send"?:<base64 body>}` → `{recv:<base64>, bytes, truncated}`
 — same one-shot dial+relay+close as net, but the broker first writes `inject` with `{{secret}}`
 substituted from the vault (TLS if `tls`); the holder's request never contains the key, and
@@ -442,11 +451,12 @@ capdel tunnel --relay https://pod…/capdel-relay --broker-id NAME   # dial out 
 capdel mint fs   --root PATH --ops list,read [--ttl 4h] [--name …]     → prints id + token
 capdel mint exec --allow "git status" --allow "ls" --cwd-root PATH …   → prints id + token
 capdel mint net  --allow "api.github.com:443" --allow "10.0.0.5:*" …   → prints id + token
-capdel mint llm --models gpt-4o,glm-4.6 [--base-url …] [--max-tokens …]      → prints id + token (broker injects CAPDEL_LLM_KEY)
   # any mint may add [--closes-on EVENT …]: trusted events that auto-revoke the cap
 capdel vault --name openai --allow api.openai.com:443 \
              --inject 'GET /v1/models HTTP/1.1\r\nHost: api.openai.com\r\nAuthorization: Bearer {{secret}}\r\nConnection: close\r\n\r\n' \
              [--no-tls] [--no-pop] [--ttl 4h] [--max-bytes N] [--timeout S]   # reads the value from STDIN; vaults it; prints id + token (issue #19)
+capdel vault --name nearai --allow cloud-api.near.ai:443 --http --inject 'Authorization: Bearer {{secret}}' \
+             [--json-allow model=a,b] [--json-max max_tokens=N] …       # http mode: /caps/<id>/proxy/<path>
 capdel event NAME           # fire a trusted event; closes every cap whose --closes-on lists it
 capdel tree | capdel audit [--cap ID] | capdel requests
 capdel approve REQ [--ttl 1h] | capdel deny REQ | capdel revoke CAP

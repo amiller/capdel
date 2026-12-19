@@ -165,7 +165,7 @@ a signal a delegated holder *cannot* forge.
 
 ## `secret` caps — paste-vault a credential, the broker injects it (issue #19)
 
-`fs | exec | net | llm` all scope access to things the broker's machine *has*. `secret`
+`fs | exec | net` all scope access to things the broker's machine *has*. `secret`
 covers the one thing the SPEC names first — a credential the remote agent otherwise
 "holds the whole of, not the narrow slice." You paste a key once, capdel vaults it
 (encrypted at rest), and it is *used* broker-side so the plaintext never enters any
@@ -197,9 +197,19 @@ capdel audit --cap $ID      # each connect row: cap, ts, dest=api.openai.com:443
 
 Trustworthy only under confinement (the SPEC §4 caveat): unconfined, a holder with
 FS access on the broker machine can read the vault directly. `secret` caps default to
-PoP (`--pop`) so a leaked token ≠ a spent key. The sibling `llm` cap is the narrow,
-single-protocol version of the same idea — one canned chat/completions shape with a
-key from the broker env; `secret` is the general, arbitrary-destination mechanism.
+PoP (`--pop`) so a leaked token ≠ a spent key.
+
+With `--http` a secret cap is an HTTP proxy to its one destination instead: any request to
+`/caps/<id>/proxy/<path>` is forwarded to `https://<host>:<port>/<path>` with the client's
+`Authorization` replaced by the `--inject` header line, and the response is streamed back.
+`--json-allow FIELD=a,b` and `--json-max FIELD=N` restrict top-level fields of JSON request
+bodies. This is how to share an LLM API key: point an OpenAI-compatible client at
+`base_url=<broker>/caps/<id>/proxy/v1` with the capdel token as its API key.
+
+```sh
+python3 capdel.py vault --name nearai --allow cloud-api.near.ai:443 --http --no-pop \
+  --inject 'Authorization: Bearer {{secret}}' < ~/.near-ai-key
+```
 
 ## Trying it on a subagent
 
