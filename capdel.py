@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """capdel — broker for dynamic capability delegation to agents. See SPEC.md."""
-import argparse, base64, contextlib, ctypes, fcntl, hashlib, hmac, json, os, platform, re, secrets, signal, socket, ssl, subprocess, sys, threading, time
+import argparse, base64, contextlib, ctypes, fcntl, hashlib, hmac, http.client, json, os, platform, re, secrets, signal, socket, ssl, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -1426,43 +1426,95 @@ def cmd_serve(a):
     srv.serve_forever()
 
 
+TUNNEL_IDLE = 300  # tunnel: seconds without a chunk on either hop before a stream is declared dead
+
+
+def _frame(o):
+    return json.dumps(o, separators=(",", ":")).encode() + b"\n"
+
+
+def _reply_frames(conn, method, path, headers, body):
+    """Yield the NDJSON frames of one job's reply (wire: pod/README.md): a {"status","headers"}
+    head, one {"b64":…} per body chunk AS THE BROKER PRODUCES IT, then {"end":true} — or an
+    {"error":…} frame when the broker fails, so the relay can never mistake a broken stream
+    for a finished one."""
+    try:
+        conn.request(method, path, body=body.encode() if body else None, headers=headers)
+        resp = conn.getresponse()
+    except (OSError, http.client.HTTPException) as e:   # no response at all: answer 502 on the broker's behalf
+        yield _frame({"status": 502, "headers": {"content-type": "application/json"}})
+        yield _frame({"b64": base64.b64encode(json.dumps({"error": f"local broker unreachable: {e}"}).encode()).decode()})
+        yield _frame({"end": True})
+        return
+    yield _frame({"status": resp.status, "headers": {k.lower(): v for k, v in resp.getheaders()}})
+    try:
+        while chunk := resp.read1(1 << 16):         # read1: the next chunk as it lands; read() waits for the end
+            yield _frame({"b64": base64.b64encode(chunk).decode()})
+    except Exception as e:                            # the broker died or stalled mid-body
+        yield _frame({"error": f"broker stream failed: {e!r}"})
+        return
+    yield _frame({"end": True})
+
+
+class _Frames:
+    """File-like POST body over a frame generator, produced only as http.client asks — so the
+    relay's read pace (ultimately the agent's) sets how fast we read the local broker."""
+    def __init__(self, gen):
+        self.it, self.pending, self.done = gen, b"", False
+
+    def read(self, n):
+        if not self.pending and not self.done:
+            self.pending = next(self.it, b"")
+            self.done = not self.pending
+        out, self.pending = self.pending[:n], self.pending[n:]
+        return out
+
+
 def cmd_tunnel(a):
-    # Dial-out relay client (§3.7): long-poll the pod relay for requests aimed at this
-    # broker, replay each against the LOCAL broker, post the response back. No inbound
-    # port on this machine; the broker is the only thing that enforces anything.
-    import urllib.request, urllib.error
-    relay, bid, local = a.relay.rstrip("/"), a.broker_id, f"http://{a.broker}"
+    # Dial-out relay client (§3.7): long-poll the pod relay for requests aimed at this broker,
+    # replay each against the LOCAL broker and stream the response back frame by frame — status
+    # + headers first, then body chunks as they arrive (_reply_frames; wire in pod/README.md).
+    # No inbound port on this machine; the broker is the only thing that enforces anything.
+    # One thread per job so a long stream (SSE) doesn't hold up the queue; `slots` caps them and
+    # while the cap is hit we simply stop pulling — excess jobs wait in the relay's queue, not here.
+    import urllib.request, urllib.error, urllib.parse
+    relay, bid = a.relay.rstrip("/"), a.broker_id
+    up = urllib.parse.urlsplit(f"http://{a.broker}")
     sec = {"X-Capdel-Relay-Secret": a.secret} if a.secret else {}
-    def call(url, data=None, headers=None, method=None, timeout=40):
-        r = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
-        return urllib.request.urlopen(r, timeout=timeout)
-    print(f"capdel tunnel: {relay} <-> {local} as broker {bid!r}", file=sys.stderr)
+    slots = threading.BoundedSemaphore(a.inflight)
+
+    def serve(job):
+        conn = http.client.HTTPConnection(up.hostname, up.port or 80, timeout=TUNNEL_IDLE)
+        headers = dict(job.get("headers") or {})
+        headers["X-Capdel-Public-Base"] = f"{relay}/b/{bid}"  # so hints point at the relay, not localhost
+        try:
+            req = urllib.request.Request(f"{relay}/_reply/{bid}/{job['req_id']}",
+                 data=_Frames(_reply_frames(conn, job["method"], job["path"], headers, job.get("body"))),
+                 headers={**sec, "Content-Type": "application/x-ndjson", "Transfer-encoding": "chunked"},
+                 method="POST")
+            with urllib.request.urlopen(req, timeout=TUNNEL_IDLE) as r:
+                reply = json.load(r)
+                if not reply.get("ok"):
+                    print(f"reply for {job['req_id']}: {reply.get('error')}", file=sys.stderr)
+        except Exception as e:
+            print(f"reply error: {e!r}", file=sys.stderr)
+        finally:
+            conn.close(); slots.release()
+
+    print(f"capdel tunnel: {relay} <-> http://{a.broker} as broker {bid!r}", file=sys.stderr)
     while True:
+        slots.acquire()
         try:
-            with call(f"{relay}/_pull/{bid}?wait=25", headers=sec, timeout=40) as r:
-                if r.status == 204: continue
-                job = json.loads(r.read())
+            req = urllib.request.Request(f"{relay}/_pull/{bid}?wait=25", headers=sec)
+            with urllib.request.urlopen(req, timeout=40) as r:
+                if r.status != 204:
+                    threading.Thread(target=serve, args=(json.loads(r.read()),), daemon=True).start()
+                    continue                                  # serve() returns the slot
         except urllib.error.HTTPError as e:
-            print(f"pull error {e.code}: {e.read()[:200]}", file=sys.stderr); time.sleep(3); continue
+            print(f"pull error {e.code}: {e.read()[:200]}", file=sys.stderr); time.sleep(3)
         except (urllib.error.URLError, TimeoutError, ConnectionError):
-            time.sleep(3); continue
-        body = job.get("body")
-        lheaders = dict(job.get("headers") or {})
-        lheaders["X-Capdel-Public-Base"] = f"{relay}/b/{bid}"  # so hints point at the relay, not localhost
-        try:
-            with call(local + job["path"], data=body.encode() if body else None,
-                      headers=lheaders, method=job["method"], timeout=90) as lr:
-                status, out = lr.status, lr.read().decode()
-        except urllib.error.HTTPError as e:
-            status, out = e.code, e.read().decode()
-        except Exception as e:
-            status, out = 502, json.dumps({"error": f"local broker unreachable: {e}"})
-        try:
-            call(f"{relay}/_reply/{bid}/{job['req_id']}",
-                 data=json.dumps({"status": status, "body": out}).encode(),
-                 headers={**sec, "Content-Type": "application/json"}, method="POST", timeout=15).read()
-        except Exception as e:
-            print(f"reply error: {e}", file=sys.stderr)
+            time.sleep(3)
+        slots.release()
 
 
 def main():
@@ -1482,6 +1534,8 @@ def main():
     s.add_argument("--relay", required=True); s.add_argument("--broker-id", dest="broker_id", required=True)
     s.add_argument("--broker", default="127.0.0.1:4571")
     s.add_argument("--secret", default=os.environ.get("CAPDEL_RELAY_SECRET"))
+    s.add_argument("--inflight", type=int, default=16,
+                   help="max jobs served at once (a long stream holds a slot); past this the tunnel stops pulling")
     s.set_defaults(f=cmd_tunnel)
     s = sub.add_parser("mint")
     s.add_argument("type", choices=["fs", "exec", "net", "llm"])

@@ -1,7 +1,8 @@
 // capdel-relay — a dstack pod app that is the public rendezvous for a laptop capdel
 // broker (SPEC §3.7). The laptop dials OUT (`capdel tunnel`), long-polling this relay
-// for requests and posting responses back; this relay never holds authority — it only
-// forwards. A remote agent reaches a capability at
+// for requests and posting responses back — streamed, never buffered (see "Wire" in
+// pod/README.md), so SSE arrives chunk by chunk and binary bodies pass byte-exact; this
+// relay never holds authority — it only forwards. A remote agent reaches a capability at
 //   <pod>/capdel-relay/b/<broker-id>/caps/<id>/invoke   (Bearer <capdel-token>)
 // and the enforcement happens on the laptop, in the broker. The relay also renders a
 // READ-ONLY dashboard of the live grant tree (pulled through the tunnel with the owner
@@ -11,21 +12,36 @@
 //                CAPDEL_OWNER_SECRET (lets the dashboard read/rule the broker's owner endpoints).
 
 type Job = { req_id: string; method: string; path: string; headers: Record<string, string>; body: string | null };
-type Reply = { status: number; body: string };
+type Head = { status: number; headers: Record<string, string> };
+type Reply = Head & { body: ReadableStream<Uint8Array> };
+// How the agent's pending call receives its reply: `start` hands over head + body stream,
+// `abort` fails it (before `start`: a 502; after: the body stream is errored).
+type Sink = { start: (head: Head, body: ReadableStream<Uint8Array>) => void; abort: (err: Error) => void };
+// One NDJSON line of a /_reply POST (wire: pod/README.md).
+type Frame = Head | { b64: string } | { end: true } | { error: string };
 
 const queue = new Map<string, Job[]>();                         // broker-id -> pending jobs
 const waiters = new Map<string, ((j: Job) => void)[]>();        // broker-id -> long-poll resolvers
-const replies = new Map<string, (r: Reply) => void>();          // req_id -> reply resolver
+const replies = new Map<string, Sink>();                        // req_id -> the agent waiting on it
 const lastSeen = new Map<string, number>();                     // broker-id -> ts (liveness)
 const recent: { ts: number; bid: string; method: string; path: string; status: number }[] = [];
 
+// Headers that describe THIS hop's framing — the relay sets its own; everything else the
+// broker sent (Content-Type, Content-Encoding, Cache-Control, …) passes through to the agent.
+const HOP = new Set(["content-length", "connection", "transfer-encoding", "keep-alive", "te", "trailer", "upgrade"]);
+const JSON_CT = { "content-type": "application/json" };
+const stream = (s: string) => new Response(s).body!;
+const jsonErr = (status: number, msg: string): Reply => ({ status, headers: JSON_CT, body: stream(JSON.stringify({ error: msg })) });
+
 const json = (o: unknown, s = 200) =>
-  new Response(JSON.stringify(o), { status: s, headers: { "content-type": "application/json" } });
+  new Response(JSON.stringify(o), { status: s, headers: JSON_CT });
 const html = (s: string) =>
   new Response(s, { headers: { "content-type": "text/html; charset=utf-8" } });
 
-// Enqueue a job for a broker and await its reply. Both the remote-agent passthrough and
-// the dashboard's own tree-fetch go through here — same path, same enforcement.
+// Enqueue a job for a broker and await the HEAD of its reply: status + headers + a body stream
+// that keeps filling in. `timeoutMs` bounds time-to-head only — once the broker has answered, the
+// body runs as long as it runs (an SSE stream may be minutes). Both the remote-agent passthrough
+// and the dashboard's own tree-fetch go through here — same path, same enforcement.
 function relayCall(bid: string, method: string, path: string, headers: Record<string, string>,
                    body: string | null, timeoutMs = 30000): Promise<Reply> {
   const req_id = crypto.randomUUID();
@@ -34,9 +50,37 @@ function relayCall(bid: string, method: string, path: string, headers: Record<st
   if (w && w.length) w.shift()!(job);
   else (queue.get(bid) ?? queue.set(bid, []).get(bid)!).push(job);
   return new Promise((resolve) => {
-    const t = setTimeout(() => { replies.delete(req_id); resolve({ status: 504, body: '{"error":"tunnel timeout — broker offline?"}' }); }, timeoutMs);
-    replies.set(req_id, (r) => { clearTimeout(t); resolve(r); });
+    const t = setTimeout(() => { replies.delete(req_id); resolve(jsonErr(504, "tunnel timeout — broker offline?")); }, timeoutMs);
+    replies.set(req_id, {
+      start: (head, body) => { clearTimeout(t); resolve({ ...head, body }); },
+      abort: (e) => { clearTimeout(t); resolve(jsonErr(502, `tunnel reply aborted: ${e.message}`)); },
+    });
   });
+}
+
+// Whole-body form for callers that want text (the dashboard's JSON fetches).
+async function relayText(bid: string, method: string, path: string, headers: Record<string, string>,
+                         body: string | null, timeoutMs = 30000): Promise<{ status: number; body: string }> {
+  const r = await relayCall(bid, method, path, headers, body, timeoutMs);
+  return { status: r.status, body: await new Response(r.body).text() };
+}
+
+// Parse the tunnel's NDJSON reply frames. Cancels the POST body when abandoned, so a tunnel
+// streaming into a departed agent gets a connection error instead of a black hole.
+async function* frames(post: ReadableStream<Uint8Array>): AsyncGenerator<Frame, void, void> {
+  const reader = post.pipeThrough(new TextDecoderStream()).getReader();
+  let buf = "";
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      buf += value ?? "";
+      let i;
+      while ((i = buf.indexOf("\n")) >= 0) { const line = buf.slice(0, i); buf = buf.slice(i + 1); yield JSON.parse(line); }
+      if (done) return;
+    }
+  } finally {
+    reader.cancel().catch(() => {});
+  }
 }
 
 function secretOk(req: Request, url: URL, secret: string | undefined): boolean {
@@ -82,14 +126,42 @@ export default async function handler(req: Request, ctx: { env: Record<string, s
     });
   }
 
-  // --- laptop side: post the response for a job it just executed ---
+  // --- laptop side: stream the response for a job it is executing ---
   if (path.startsWith("/_reply/")) {
     if (!secretOk(req, url, RELAY_SECRET)) return new Response("forbidden", { status: 403 });
     const req_id = path.slice("/_reply/".length).split("/").slice(1).join("/");
-    const r = replies.get(req_id);
-    const payload = await req.json().catch(() => null) as Reply | null;
-    if (r && payload) { replies.delete(req_id); r(payload); }
-    return json({ ok: !!(r && payload) });
+    const sink = replies.get(req_id);
+    if (!sink || !req.body) return json({ ok: false, error: "no agent waiting for this reply (timed out or gone)" });
+    replies.delete(req_id);
+    // The POST body IS the reply, as NDJSON frames: head, body chunks, {"end":true}. Status and
+    // headers go out to the agent with the first frame; the body then streams. Anything else — an
+    // {"error"} frame, a POST that ends early, a frame that won't parse — ERRORS the agent's
+    // response (hyper cuts the connection): a truncated stream must never look like a finished
+    // one. `await writer.write` is the backpressure: we stop reading the tunnel exactly when the
+    // agent stops reading us.
+    const it = frames(req.body);
+    const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
+    const writer = writable.getWriter();
+    const fail = async (why: string) => {
+      console.error(`capdel-relay: reply ${req_id}: ${why}`);
+      await writer.abort(new Error(why)).catch(() => {});
+      sink.abort(new Error(why));
+      return json({ ok: false, error: why });
+    };
+    const head = await it.next();
+    if (head.done) return await fail("tunnel dropped before the head frame");
+    if (!("status" in head.value)) return await fail("error" in head.value ? head.value.error : "tunnel sent no head");
+    sink.start({ status: head.value.status, headers: head.value.headers ?? {} }, readable);
+    try {
+      for await (const f of it) {
+        if ("end" in f) { await writer.close(); return json({ ok: true }); }
+        if (!("b64" in f)) throw new Error("error" in f ? f.error : "unexpected frame after head");
+        await writer.write(Uint8Array.from(atob(f.b64), (c) => c.charCodeAt(0)));
+      }
+      return await fail("tunnel dropped mid-stream");
+    } catch (e) {
+      return await fail(`stream aborted: ${(e as Error).message}`);
+    }
   }
 
   // --- remote agent side: exercise a capability through the tunnel ---
@@ -111,7 +183,9 @@ export default async function handler(req: Request, ctx: { env: Record<string, s
     const res = await relayCall(bid, req.method, cpath + url.search, headers, body);
     recent.unshift({ ts: Date.now(), bid, method: req.method, path: cpath, status: res.status });
     if (recent.length > 50) recent.pop();
-    return new Response(res.body, { status: res.status, headers: { "content-type": "application/json" } });
+    // Status + headers with the first frame, then the body as it streams in from the laptop:
+    // SSE arrives incrementally, gzip passes through byte-exact. Framing headers are ours.
+    return new Response(res.body, { status: res.status, headers: Object.entries(res.headers).filter(([k]) => !HOP.has(k.toLowerCase())) });
   }
 
   // --- read-only dashboard ---
@@ -125,7 +199,7 @@ export default async function handler(req: Request, ctx: { env: Record<string, s
     // same way it gates the /_tree read.
     let flash: string | null = null;
     if (url.searchParams.get("clear") === "1" && bid && OWNER_SECRET) {
-      const g = await relayCall(bid, "POST", "/_gc", { Authorization: `Bearer ${OWNER_SECRET}` }, null, 8000);
+      const g = await relayText(bid, "POST", "/_gc", { Authorization: `Bearer ${OWNER_SECRET}` }, null, 8000);
       try {
         const j = JSON.parse(g.body);
         flash = g.status === 200
@@ -139,7 +213,7 @@ export default async function handler(req: Request, ctx: { env: Record<string, s
       if ((action === "approve" || action === "deny") && rid) {
         const body = action === "approve"
           ? JSON.stringify({ ttl_s: Number(url.searchParams.get("ttl_s") || 3600) }) : null;
-        const ar = await relayCall(bid, "POST", `/_requests/${encodeURIComponent(rid)}/${action}`,
+        const ar = await relayText(bid, "POST", `/_requests/${encodeURIComponent(rid)}/${action}`,
           { Authorization: `Bearer ${OWNER_SECRET}`, "Content-Type": "application/json" }, body, 8000);
         try {
           const j = JSON.parse(ar.body);
@@ -151,10 +225,10 @@ export default async function handler(req: Request, ctx: { env: Record<string, s
     let tree: unknown = null, treeErr: string | null = null;
     let requests: any[] = [];
     if (bid && OWNER_SECRET) {
-      const r = await relayCall(bid, "GET", "/_tree", { Authorization: `Bearer ${OWNER_SECRET}` }, null, 8000);
+      const r = await relayText(bid, "GET", "/_tree", { Authorization: `Bearer ${OWNER_SECRET}` }, null, 8000);
       if (r.status === 200) tree = JSON.parse(r.body).tree;
       else treeErr = `broker returned ${r.status}: ${r.body}`;
-      const rr = await relayCall(bid, "GET", "/_requests", { Authorization: `Bearer ${OWNER_SECRET}` }, null, 8000);
+      const rr = await relayText(bid, "GET", "/_requests", { Authorization: `Bearer ${OWNER_SECRET}` }, null, 8000);
       if (rr.status === 200) { try { requests = JSON.parse(rr.body).requests || []; } catch {} }
     } else if (bid && !OWNER_SECRET) {
       treeErr = "CAPDEL_OWNER_SECRET not set on the relay — cannot read the grant tree";
