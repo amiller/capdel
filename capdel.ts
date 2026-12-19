@@ -185,9 +185,6 @@ function validateConstraints(type_: string, c: Cap) {
   } else if (type_ === "net") {
     const allow = c.allow;
     if (!allow?.length || !allow.every((a: unknown) => Array.isArray(a) && a.length === 2 && typeof a[0] === "string" && typeof a[1] === "number" && Number.isInteger(a[1]) && a[1] >= 0)) throw new Denied("net 'allow' must be a non-empty list of [host, port] (port int, 0=any)");
-  } else if (type_ === "llm") {
-    if (!c.models?.length || !c.models.every((m: unknown) => typeof m === "string")) throw new Denied("llm 'models' must be a non-empty list of model-name strings");
-    if ("max_tokens" in c && !(Number.isInteger(c.max_tokens) && c.max_tokens > 0)) throw new Denied("llm 'max_tokens' must be a positive int");
   } else throw new Denied(`unknown capability type ${JSON.stringify(type_)}`);
 }
 function checkSubset(type_: string, child: Cap, parentCap: Cap) {
@@ -203,15 +200,10 @@ function checkSubset(type_: string, child: Cap, parentCap: Cap) {
     if (!pathUnder(p.cwd_root, child.cwd_root)) throw new Denied(`cwd_root ${child.cwd_root} is not under parent's ${p.cwd_root}`);
     if ((child.timeout_s ?? DEF_TIMEOUT) > (p.timeout_s ?? DEF_TIMEOUT)) throw new Denied("timeout_s exceeds parent's");
     if ((child.max_output ?? DEF_MAX_OUTPUT) > (p.max_output ?? DEF_MAX_OUTPUT)) throw new Denied("max_output exceeds parent's");
-  } else if (type_ === "net") {
+  } else {
     for (const [ch, cp] of child.allow) if (!p.allow.some(([ph, pp]: [string, number]) => ph === ch && (pp === 0 || pp === cp))) throw new Denied(`destination [${ch}, ${cp}] not covered by parent allow`);
     if ((child.max_bytes ?? DEF_MAX_BYTES) > (p.max_bytes ?? DEF_MAX_BYTES)) throw new Denied("max_bytes exceeds parent's");
     if ((child.timeout_s ?? DEF_TIMEOUT) > (p.timeout_s ?? DEF_TIMEOUT)) throw new Denied("timeout_s exceeds parent's");
-  } else {
-    const extra = [...child.models].filter((m: string) => !p.models.includes(m));
-    if (extra.length) throw new Denied(`models ${extra.sort()} exceed parent models`);
-    if ((child.max_tokens ?? (1 << 30)) > (p.max_tokens ?? (1 << 30))) throw new Denied("max_tokens exceeds parent's");
-    if ((child.base_url ?? p.base_url) !== p.base_url) throw new Denied("base_url may not differ from parent's");
   }
 }
 function validateClosesOn(events: unknown): string[] {
@@ -309,27 +301,10 @@ async function netInvoke(cap: Cap, body: Cap): Promise<Cap> {
   let o = 0; for (const c2 of chunks) { merged.set(c2, o); o += c2.length; }
   return { recv: encodeBase64(merged), bytes: total, truncated: total >= maxBytes };
 }
-async function llmInvoke(cap: Cap, body: Cap): Promise<Cap> {
-  const c = cap.constraints;
-  if (body.op !== "chat") throw new Denied(`op ${JSON.stringify(body.op)} not supported; llm op is 'chat'`);
-  const key = Deno.env.get("CAPDEL_LLM_KEY");
-  if (!key) throw new Denied("broker has no CAPDEL_LLM_KEY configured — cannot exercise an llm cap");
-  const model = body.model ?? c.models[0];
-  if (!c.models.includes(model)) throw new Denied(`model ${JSON.stringify(model)} not in allowed models ${JSON.stringify(c.models)}`);
-  if (!Array.isArray(body.messages) || !body.messages.length) throw new Denied("'messages' must be a non-empty list");
-  const base = c.base_url ?? Deno.env.get("CAPDEL_LLM_BASE_URL") ?? "https://api.z.ai/api/coding/paas/v4";
-  // deno-lint-ignore no-explicit-any
-  const payload: any = { model, messages: body.messages, temperature: body.temperature ?? 0 };
-  const capMax = c.max_tokens, reqMax = body.max_tokens;
-  if (capMax || reqMax) payload.max_tokens = Math.min(reqMax || capMax, capMax || reqMax);
-  const resp = await fetch(base.replace(/\/$/, "") + "/chat/completions", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${key}` }, body: JSON.stringify(payload) });
-  if (!resp.ok) throw new Denied(`llm upstream ${resp.status}: ${(await resp.text()).slice(0, 200)}`);
-  return await resp.json();
-}
 function deadline<T>(p: Promise<T>, ms: number): Promise<T> {
   return Promise.race([p, new Promise<T>((_, rej) => setTimeout(() => rej(new Denied("connection timed out (peer may not have closed; send Connection: close)")), ms))]);
 }
-const INVOKE: Record<string, (c: Cap, b: Cap) => Promise<Cap>> = { fs: fsInvoke, exec: execInvoke, net: netInvoke, llm: llmInvoke };
+const INVOKE: Record<string, (c: Cap, b: Cap) => Promise<Cap>> = { fs: fsInvoke, exec: execInvoke, net: netInvoke };
 
 function describe(cap: Cap, base: string): Cap {
   const c = cap.constraints;
@@ -470,7 +445,6 @@ function fmtConstraints(cap: Cap): string {
   const c = cap.constraints;
   if (cap.type === "fs") return `fs ${c.ops.join(",")} ${c.root}`;
   if (cap.type === "exec") return `exec [${c.allow.map((a: string[]) => a.join(" ")).join(" | ")}] cwd=${c.cwd_root}`;
-  if (cap.type === "llm") return `llm [${c.models.join(",")}]${c.max_tokens ? ` ≤${c.max_tokens}tok` : ""}`;
   return `net [${c.allow.map(([h, p]: [string, number]) => `${h}:${p ? p : "*"}`).join(", ")}]`;
 }
 function treeData(): Cap[] {
@@ -518,8 +492,7 @@ async function main() {
     let constraints: Cap;
     if (type_ === "fs") { constraints = { root: Deno.realPathSync(flag(args, "--root")!), ops: (flag(args, "--ops") ?? "list,read").split(",") }; const mb = flag(args, "--max-bytes"); if (mb) constraints.max_bytes = parseInt(mb); }
     else if (type_ === "exec") { constraints = { allow: flags(args, "--allow").map((a) => a.split(/\s+/)), cwd_root: Deno.realPathSync(flag(args, "--cwd-root")!) }; const t = flag(args, "--timeout"); if (t) constraints.timeout_s = parseInt(t); }
-    else if (type_ === "net") { constraints = { allow: flags(args, "--allow").map(parseDest) }; const mb = flag(args, "--max-bytes"); if (mb) constraints.max_bytes = parseInt(mb); const t = flag(args, "--timeout"); if (t) constraints.timeout_s = parseInt(t); }
-    else { constraints = { models: flags(args, "--models").flatMap((m) => m.split(",")) }; const bu = flag(args, "--base-url"); if (bu) constraints.base_url = bu; const mt = flag(args, "--max-tokens"); if (mt) constraints.max_tokens = parseInt(mt); }
+    else { constraints = { allow: flags(args, "--allow").map(parseDest) }; const mb = flag(args, "--max-bytes"); if (mb) constraints.max_bytes = parseInt(mb); const t = flag(args, "--timeout"); if (t) constraints.timeout_s = parseInt(t); }
     const [cap, token] = await mint(type_, constraints, flag(args, "--name") ?? "root grant", parseTtl(flag(args, "--ttl") ?? "4h"), null, has(args, "--pop"), flags(args, "--closes-on"));
     console.log(`id=${cap.id}\ntoken=${token}\nexpires_at=${cap.expires_at}`);
     return;

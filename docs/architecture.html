@@ -171,7 +171,7 @@
           <text x="332" y="479" font-size="12" class="mt" letter-spacing="1.2" fill="var(--faint)">YOUR MACHINE (or a relay pod)</text>
           <rect x="332" y="490" width="430" height="58" rx="10" fill="var(--surface)" stroke="var(--brass)" stroke-width="1.2"></rect>
           <text x="350" y="514" font-size="15" font-weight="680" class="mt" fill="var(--ink)">capdel broker</text>
-          <text x="350" y="534" font-size="11.5" class="mt" fill="var(--muted)">fs · exec · net · llm — a reference monitor that holds the key / authority</text>
+          <text x="350" y="534" font-size="11.5" class="mt" fill="var(--muted)">fs · exec · net · secret — a reference monitor that holds the key / authority</text>
 
           <!-- arrow: you -> oauth3 -->
           <path d="M166 78 L166 174" fill="none" stroke="var(--brass)" stroke-width="1.6" marker-end="url(#arw)"></path>
@@ -181,9 +181,9 @@
           <path d="M310 250 L278 250" fill="none" stroke="var(--brass)" stroke-width="1.6" marker-end="url(#arw)"></path>
           <text x="293" y="240" font-size="11" class="mt" fill="var(--muted)" text-anchor="middle">jar</text>
 
-          <!-- arrow: teleport-pod -> capdel (llm) -->
+          <!-- arrow: teleport-pod -> capdel (secret) -->
           <path d="M420 328 L420 486" fill="none" stroke="var(--brass)" stroke-width="1.6" marker-end="url(#arw)"></path>
-          <text x="432" y="404" font-size="11.5" class="mt" fill="var(--muted)">llm · revocable cap token</text>
+          <text x="432" y="404" font-size="11.5" class="mt" fill="var(--muted)">secret · revocable cap token</text>
           <text x="432" y="421" font-size="10.5" class="mt" fill="var(--faint)">broker injects the key</text>
         </svg>
       </div>
@@ -215,7 +215,7 @@
         <div class="layer">
           <div class="name">capdel<small>resource layer</small></div>
           <div class="body">
-            <p>A local reference monitor. It delegates <code>fs · exec · net · llm</code> between agents of different trust — minted at dispatch time, attenuated, escalatable, revocable to the leaf. Runs on your machine; a dstack pod can act as a dial-out relay so a remote agent reaches it without the authority ever leaving home.</p>
+            <p>A local reference monitor. It delegates <code>fs · exec · net · secret</code> between agents of different trust — minted at dispatch time, attenuated, escalatable, revocable to the leaf. Runs on your machine; a dstack pod can act as a dial-out relay so a remote agent reaches it without the authority ever leaving home.</p>
             <div class="meta"><span>delegates <b>local / agent resources</b></span><span>enforces <b>what a holder may do</b></span></div>
           </div>
         </div>
@@ -234,7 +234,7 @@
         <ol>
           <li><span><b>Runs on dstack-webhost.</b> Deployed as a pod app; reads its config from <code>ctx.env</code>, persists vouchers in <code>ctx.dataDir</code>, served at <code>/teleport-pod</code> — attested like any project.</span></li>
           <li><span><b>Borrows an account through oauth3.</b> A visitor clicks connect → approves on the oauth3 screen → the pod gets a <code>jar-cap</code> token and posts as them, <b>without their X password ever touching the app.</b></span></li>
-          <li><span><b>Borrows a key through capdel.</b> Its content filter calls the shared model via a capdel <code>llm</code> capability — the broker injects the key, the pod holds only a <b>revocable cap token</b>. Kill it and the app is cut off instantly.</span></li>
+          <li><span><b>Borrows a key through capdel.</b> Its content filter calls the shared model via a capdel <code>secret</code> capability in http mode — the broker injects the key, the pod holds only a <b>revocable cap token</b>. Kill it and the app is cut off instantly.</span></li>
         </ol>
       </div>
     </div>
