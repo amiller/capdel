@@ -359,6 +359,7 @@ def validate_constraints(type_, c):
         for key in ("cpu_quota_us", "memory_max_bytes", "disk_max_bps"):
             if key in c and (not isinstance(c[key], int) or c[key] <= 0):
                 raise Denied(f"exec {key} must be a positive integer")
+        _check_enforceable(c)
     elif type_ == "net":
         allow = c.get("allow")
         if not allow or not all(isinstance(a, list) and len(a) == 2 and isinstance(a[0], str)
@@ -563,6 +564,99 @@ def _syscall(number, *args):
 
 
 _SYSTEM_RO = ("/usr", "/bin", "/lib", "/lib64")  # read+execute: interpreter & loader dirs
+
+# macOS (Seatbelt) counterpart of _SYSTEM_RO — what an ordinary command needs to start, read+execute
+# only. /usr, /bin, /sbin, /System/Library: dyld, libSystem and every system framework (a CLT,
+# python.org or Homebrew python3 links CoreFoundation et al.); the Cryptexes: the dyld shared cache;
+# /Library/{Developer,Frameworks,Java,Python,Apple}: the Xcode CLT that /usr/bin/python3|git|clang
+# shim into, python.org/JDK installs, Rosetta; /opt/homebrew/*: the Apple-Silicon package manager (its
+# service data under opt/homebrew/var is deliberately NOT listed); /private/etc and
+# /private/var/db/timezone: tz, path_helper, CA bundle, passwd (getpwuid falls back to it when
+# opendirectoryd is unreachable). /System is NOT granted wholesale: /System/Volumes/Data is the
+# Data-volume mount point.
+_DARWIN_RO = ("/usr", "/bin", "/sbin", "/System/Library",
+              "/System/Cryptexes/App", "/System/Cryptexes/OS",
+              "/System/Volumes/Preboot/Cryptexes/App/System", "/System/Volumes/Preboot/Cryptexes/OS",
+              "/Library/Apple", "/Library/Developer", "/Library/Frameworks", "/Library/Java", "/Library/Python",
+              "/Library/Preferences",
+              "/opt/homebrew/bin", "/opt/homebrew/sbin", "/opt/homebrew/lib", "/opt/homebrew/opt",
+              "/opt/homebrew/Cellar", "/opt/homebrew/Frameworks", "/opt/homebrew/share", "/opt/homebrew/include",
+              "/opt/homebrew/etc", "/private/etc", "/private/var/db/timezone")
+_DARWIN_ALIASES = ("/etc", "/tmp", "/var")  # stat/readlink of the -> /private/* symlinks themselves
+_DARWIN_DEV_RW, _DARWIN_DEV_RO, _DARWIN_DEV_FD = ("/dev/null", "/dev/zero"), ("/dev/random", "/dev/urandom"), "/dev/fd"
+_DARWIN_MACH = ("com.apple.system.opendirectoryd.libinfo", "com.apple.system.opendirectoryd.membership",  # getpwuid/getgrgid
+                "com.apple.bsd.dirhelper", "com.apple.SecurityServer", "com.apple.trustd.agent", "com.apple.ocspd",
+                "com.apple.networkd", "com.apple.SystemConfiguration.DNSConfiguration", "com.apple.SystemConfiguration.configd")
+# sysctl: enumerated so kern.procargs2 (every same-uid process's argv+env, incl. this broker's) stays
+# unreadable, as it is under Landlock (/proc is outside the Linux ruleset).
+_DARWIN_SYSCTL_RO = (("hw.", "machdep.", "vm.", "kern.proc.pgrp.", "kern.proc.pid.", "net.routetable."),
+                     ("kern.argmax", "kern.bootargs", "kern.hostname", "kern.maxfiles", "kern.maxfilesperproc",
+                      "kern.maxproc", "kern.ngroups", "kern.osproductversion", "kern.osrelease", "kern.ostype",
+                      "kern.osvariant_status", "kern.osversion", "kern.secure_kernel", "kern.sysv.semmns",
+                      "kern.tcsm_available", "kern.tcsm_enable", "kern.usrstack64", "kern.version", "kern.willshutdown",
+                      "security.mac.lockdown_mode_state", "sysctl.proc_cputype"))
+_DARWIN_SYSCTL_WO = ("kern.tcsm_enable", "kern.grade_cputype")  # reads that pass an output buffer (Node, Java)
+# Process/IPC floor, same one codex and the sandbox-runtime ship for running arbitrary tools: fork,
+# exec, signals and pidinfo only within this sandbox; no ptys, no /dev/tty, no debugger helpers.
+_DARWIN_BASE = ("(allow process-exec)", "(allow process-fork)",
+                "(allow process-info* (target same-sandbox))", "(allow signal (target same-sandbox))",
+                "(allow system-mac-syscall (mac-policy-name \"vnguard\"))",
+                "(allow system-mac-syscall (require-all (mac-policy-name \"Sandbox\") (mac-syscall-number 67)))",
+                "(allow system-fsctl (fsctl-command FSIOC_CAS_BSDFLAGS))",
+                "(allow system-socket (require-all (socket-domain AF_SYSTEM) (socket-protocol 2)))",
+                "(allow ipc-posix-shm)", "(allow ipc-posix-sem)",
+                "(allow iokit-open (iokit-registry-entry-class \"RootDomainUserClient\"))")
+
+
+def _sbpl(s):
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _ancestors(path):
+    out, p = [], os.path.dirname(path)
+    while p != "/":
+        out.append(p); p = os.path.dirname(p)
+    return out
+
+
+def seatbelt_profile(cwd_root):
+    """SBPL for sandbox-exec(1): read+write only under cwd_root, read+execute on the system paths an
+    ordinary macOS command needs to start, everything else denied. Network stays open because the
+    Linux ruleset does not handle it either (handled_access_net=0; no socket names in the deny
+    table). Rule set is non-overlapping (no deny but the default) because in Seatbelt a specific deny
+    beats a later general allow. Ancestor directories get metadata only, so realpath()/getcwd() work
+    without listing them; the /System/Volumes/Data form is how Seatbelt sees firmlinked paths."""
+    root = os.path.realpath(cwd_root)
+    meta = sorted(set(_ancestors(root) + _ancestors("/System/Volumes/Data" + root)))
+    prefixes, names = _DARWIN_SYSCTL_RO
+    lines = ["(version 1)", "(deny default)", *_DARWIN_BASE,
+             "(allow mach-lookup " + " ".join(f"(global-name {_sbpl(m)})" for m in _DARWIN_MACH) + ")",
+             "(allow sysctl-read " + " ".join([*(f"(sysctl-name-prefix {_sbpl(p)})" for p in prefixes),
+                                               *(f"(sysctl-name {_sbpl(n)})" for n in names)]) + ")",
+             "(allow sysctl-write " + " ".join(f"(sysctl-name {_sbpl(n)})" for n in _DARWIN_SYSCTL_WO) + ")",
+             "(allow network*)",
+             f"(allow file-read* file-write* file-map-executable file-test-existence (subpath {_sbpl(root)}))"]
+    lines += [f"(allow file-read* file-map-executable file-test-existence (subpath {_sbpl(p)}))" for p in _DARWIN_RO]
+    lines += ["(allow file-map-executable (subpath \"/private/var/db/oah\"))",  # Rosetta AOT cache
+              "(allow file-read* file-test-existence (literal \"/\"))",  # getcwd()
+              "(allow file-read-metadata file-test-existence " + " ".join(
+                  f"(literal {_sbpl(p)})" for p in (*_DARWIN_ALIASES, *meta)) + ")",
+              "(allow file-read* file-test-existence file-write-data file-ioctl " + " ".join(
+                  f"(literal {_sbpl(d)})" for d in _DARWIN_DEV_RW) + ")",
+              "(allow file-read* file-test-existence file-ioctl " + " ".join(
+                  f"(literal {_sbpl(d)})" for d in _DARWIN_DEV_RO) + ")",
+              f"(allow file-read* file-test-existence file-write-data (subpath {_sbpl(_DARWIN_DEV_FD)}))"]
+    return "\n".join(lines) + "\n"
+
+
+def _check_enforceable(c):
+    # cgroup limits and the seccomp deny list have no sandbox-exec equivalent: on darwin such caps
+    # are refused at mint AND invoke rather than run with less confinement than was granted.
+    if sys.platform == "darwin":
+            unsupported = [k for k in ("cpu_quota_us", "memory_max_bytes", "disk_max_bps", "deny_syscalls") if c.get(k)]
+            if unsupported:
+                raise Denied(f"exec {', '.join(unsupported)} are enforced with cgroups/seccomp, which macOS "
+                             "lacks; mint the cap without them")
 
 
 def _apply_landlock(rules):
@@ -777,6 +871,18 @@ def prepare_cgroup(constraints):
     return _Cgroup(path)
 
 
+def confined_command(c, argv, cgroup):
+    """How THIS platform confines an exec child — never unconfined. Linux applies Landlock + seccomp
+    in preexec_fn (after the cgroup join); macOS has no preexec hook into Seatbelt, so argv is wrapped
+    in sandbox-exec with a generated profile; anything else is refused with a clear error."""
+    if sys.platform == "linux":
+        return argv, lambda: (cgroup and cgroup.attach_self(), apply_kernel_limits(c))
+    if sys.platform == "darwin":
+        return ["/usr/bin/sandbox-exec", "-p", seatbelt_profile(c["cwd_root"]), *argv], None
+    raise subprocess.SubprocessError(f"kernel-backed exec confinement requires Linux (Landlock) or macOS "
+                                     f"(sandbox-exec), not {sys.platform!r}")
+
+
 def exec_invoke(cap, body):
     c, argv = cap["constraints"], body["argv"]
     if not (isinstance(argv, list) and argv and all(isinstance(a, str) for a in argv)):
@@ -784,12 +890,12 @@ def exec_invoke(cap, body):
     if not any(argv[:len(pref)] == pref for pref in c["allow"]):
         raise Denied(f"argv {argv[:3]}… does not extend any allowed prefix {c['allow']}")
     cwd = resolve_inside(c["cwd_root"], body.get("cwd", c["cwd_root"]))
+    _check_enforceable(c)
     cgroup = prepare_cgroup(c)
+    command, preexec = confined_command(c, argv, cgroup)
     try:
-        proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE if body.get("stdin") is not None else None,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                preexec_fn=lambda: (cgroup and cgroup.attach_self(),
-                                                    apply_kernel_limits(c)))
+        proc = subprocess.Popen(command, cwd=cwd, stdin=subprocess.PIPE if body.get("stdin") is not None else None,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=preexec)
         stdout, stderr = proc.communicate(body.get("stdin"), timeout=c.get("timeout_s", DEF_TIMEOUT))
     except subprocess.TimeoutExpired:
         proc.kill(); proc.communicate()

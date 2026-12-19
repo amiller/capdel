@@ -351,6 +351,22 @@ rejects partitions — and the io controller is enabled at the cgroup root if mi
 the kernel primitive or requested cgroup is unavailable, the invoke fails loudly; there is
 no userspace fallback.
 
+On macOS, `exec` children run under Seatbelt: the broker wraps `argv` as
+`/usr/bin/sandbox-exec -p <profile> <argv>` with a generated SBPL profile — `(deny default)`,
+read+write (and exec-map) only under `cwd_root`; read+execute on the system paths an ordinary
+command needs to start (`/usr`, `/bin`, `/sbin`, `/System/Library` and the dyld cryptexes,
+`/Library/{Apple,Developer,Frameworks,Java,Python,Preferences}`, Homebrew's
+`/opt/homebrew/{bin,sbin,lib,opt,Cellar,Frameworks,share,include,etc}`, `/private/etc`,
+`/private/var/db/timezone`); `/dev/null`, `/dev/zero` and `/dev/fd` writable; a fork/exec/
+signal floor scoped to the same sandbox; and an enumerated sysctl/mach-lookup list — notably
+no `kern.procargs2`, so other same-uid processes' argv/env (the broker's included) stay
+unreadable, as they do under Landlock. Network is not handled, exactly as on Linux.
+`deny_syscalls`, `cpu_quota_us`, `memory_max_bytes` and `disk_max_bps` have no sandbox-exec
+equivalent, so on macOS such caps are refused with `Denied` at mint and at invoke rather than
+run with less confinement than was granted. On any other platform every `exec` invoke fails
+with a clear error; no platform ever runs a child unconfined. Broker self-confinement
+(`--self-confinement`) remains Linux-only.
+
 #### Broker self-confinement (#24)
 
 `capdel serve --self-confinement` applies the same primitives to the broker process
