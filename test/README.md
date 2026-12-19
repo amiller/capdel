@@ -26,6 +26,13 @@ reason instead of failing; the VM tier covers it on a real kernel. Broker self-c
 `--self-confinement` broker side by side on the VM and asserts an outside-root read flips
 from leak to kernel-denied.
 
+Also under `pytest test/`: `test_tunnel_stream.py` drives the dial-out tunnel end to end —
+a stdlib fake upstream that streams SSE chunks with delays, the real `capdel tunnel`, and
+the real `pod/relay.ts` under `deno run` — and asserts the first chunk reaches the client
+before the upstream has finished, response headers survive, a gzip body round-trips
+byte-exact, and an upstream that dies mid-stream surfaces as an error (never a clean
+truncation). Skips without `deno` on PATH. Wire notes: `pod/README.md`.
+
 ## Tier 2 — worker isolation containers (`scenario.py` drives it)
 
 `docker compose up` brings up the whole rig:

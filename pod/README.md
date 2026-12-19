@@ -11,9 +11,47 @@ owner secret server-side (the browser never sees it).
 remote agent ──HTTPS──▶ <pod>/capdel-relay/b/<broker-id>/caps/<id>/invoke
                               │  (Bearer <capdel-token>)
                               ▼   relay enqueues, laptop long-polls it down
-   laptop: capdel broker ◀──dial-out── relay ──▶ response back to the agent
-                              enforcement here          (relay only forwards)
+   laptop: capdel broker ◀──dial-out── relay ──▶ response STREAMED back to the agent
+                              enforcement here          (status + headers, then body chunks)
 ```
+
+Responses are relayed as a **stream**, never buffered: an SSE response lands chunk by chunk as
+the broker produces it, response headers (`Content-Type`, …) pass through, and a gzip body
+arrives byte-exact. See **Wire** below.
+
+## Wire (what crosses the relay)
+
+Three routes. Everything is JSON except the reply body, which is a stream:
+
+| route | who | body |
+|---|---|---|
+| `GET /_pull/<broker-id>` (long-poll, ≤25s) | tunnel | `204`, or a job `{req_id, method, path, headers, body\|null}` |
+| `POST /_reply/<broker-id>/<req_id>` | tunnel | **NDJSON frames**, `transfer-encoding: chunked` — below |
+| `/b/<broker-id>/<broker path>` | agent | the request, forwarded (headers `Authorization`, `Content-Type`, `Capdel-*`; body as text) |
+
+A reply is one JSON object per line, written as it happens:
+
+1. `{"status":200,"headers":{"content-type":"text/event-stream"}}` — the **head**, as soon
+   as the broker has answered. The relay's 30s timeout covers time-to-head only; after that the
+   body runs as long as it runs (an SSE stream may be minutes).
+2. `{"b64":"…"}` — one **body chunk** (base64, so any bytes), as the broker produces it.
+3. `{"end":true}` — the body completed.
+
+**Anything else errors the agent's response** — its connection is cut, never ended cleanly, so a
+truncated stream can't look like a finished one — and the relay prints
+`capdel-relay: reply <req_id>: …` on stderr: an `{"error":"…"}` frame (the tunnel's broker
+connection died mid-body), a POST that ends before `{"end":true}` (the laptop/tunnel dropped),
+or a frame that won't parse. The relay answers the POST `{"ok":true}` / `{"ok":false,"error":…}`.
+
+Backpressure is pull-driven end to end: the relay only reads the tunnel's POST as the agent reads
+the relay's response (`await writer.write`), and the tunnel (stdlib `http.client` feeding a
+chunked `urlopen` body) only reads the local broker as `http.client` asks for the next frame — a
+slow agent throttles the broker instead of ballooning a buffer. The tunnel serves up to
+`--inflight` jobs at once (default 16, one thread each) so a long stream doesn't hold up the
+queue, and stops pulling while the cap is hit, so extra jobs wait in the relay's queue. A stream
+is declared dead after 5 minutes with no chunk on either hop. Hop-by-hop framing headers
+(`Content-Length`, `Connection`, `Transfer-Encoding`, …) are the relay's to set; every other
+response header is the broker's and passes through.
 
 ## Try it locally (no pod needed)
 

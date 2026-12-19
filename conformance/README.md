@@ -39,7 +39,8 @@ Current status: **run 52/52 on both brokers; interop 7/7.**
 
 ## Not yet covered (follow-on vectors)
 
-`llm` cap (needs a live key), the dial-out tunnel/relay, `gc` + request-TTL expiry,
+`llm` cap (needs a live key), the dial-out tunnel/relay (its own end-to-end test lives in
+`test/test_tunnel_stream.py` — it is transport, not authority semantics), `gc` + request-TTL expiry,
 `max_bytes` truncation edges, symlink (vs dot-dot) escapes, and the exact `describe` `how`
 hint strings (deliberately unasserted — they are guidance, not authority semantics). Add
 these to `vectors.json`; both impls must stay green.

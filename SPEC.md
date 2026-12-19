@@ -304,6 +304,12 @@ remote agent ──HTTPS──▶ pod: /capdel-relay/<broker-id>/caps/<id>/invok
   HTTP for a registered `broker-id`, forward the request frame, await the matching
   response frame, reply. It never sees a capability or a decision — enforcement stays
   on the laptop, in the broker, where the authority actually is.
+- Response frames are **streamed, not buffered**: status + headers go back first, then body
+  chunks as the broker produces them, so an SSE response arrives incrementally and a gzip
+  body passes through byte-exact. A tunnel that drops mid-stream errors the agent's response
+  rather than ending it — a truncated stream must never look like a finished one. Backpressure
+  is pull-driven end to end: the relay reads the tunnel only as the agent reads the relay.
+  The concrete HTTP long-poll framing is in `pod/README.md` ("Wire").
 - Because the relay is an oauth3 app, **reaching the tunnel is itself a delegated,
   revocable capability** — the pod's own scoped-token gate sits in front of the
   capdel URL. Two independent layers now guard a remote invoke: the oauth3 token that

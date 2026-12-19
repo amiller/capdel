@@ -243,5 +243,8 @@ For an agent on another machine (a zed/Paseo worker), the laptop broker **dials
 out** to a rendezvous instead of listening — `capdel tunnel --relay <url>
 --broker-id NAME`. The rendezvous is `pod/`, a dstack pod app (Deno) that forwards
 remote requests down the tunnel and never holds authority, plus a read-only
-dashboard of the live grant tree pulled through the tunnel. Run the whole thing
-locally with `deno run` — see `pod/README.md`. Design rationale is SPEC §3.7.
+dashboard of the live grant tree pulled through the tunnel. Responses stream through
+end to end — status + headers, then body chunks as the broker produces them — so SSE
+arrives incrementally and binary bodies pass byte-exact (`pod/README.md`, "Wire").
+Run the whole thing locally with `deno run` — see `pod/README.md`. Design rationale
+is SPEC §3.7.
