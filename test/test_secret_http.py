@@ -12,6 +12,7 @@ INJECT = "Authorization: Bearer {{secret}}"
 
 
 class Upstream(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"     # like real providers: SSE arrives chunked
     seen, go = [], threading.Event()
 
     def _do(self):
@@ -19,9 +20,11 @@ class Upstream(BaseHTTPRequestHandler):
         body = self.rfile.read(n) if n else b""
         Upstream.seen.append({"method": self.command, "path": self.path, "headers": dict(self.headers.items()), "body": body.decode()})
         if self.path == "/sse":
-            self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
-            self.wfile.write(b"data: 1\n\n"); self.wfile.flush()
-            self.wfile.write(b"data: 2\n\n" if Upstream.go.wait(5) else b"data: BUFFERED\n\n")
+            self.send_response(200); self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked"); self.end_headers()
+            chunk = lambda b: self.wfile.write(b"%x\r\n%s\r\n" % (len(b), b))
+            chunk(b"data: 1\n\n")
+            chunk(b"data: 2\n\n" if Upstream.go.wait(5) else b"data: BUFFERED\n\n"); chunk(b"")
             return
         code = 418 if self.path == "/teapot" else 200
         out = json.dumps({"path": self.path}).encode()
@@ -169,6 +172,21 @@ def test_json_allow_and_max(env):
     assert req(env, "POST", p, t, {"model": "a", "max_tokens": 101})[0] == 403
     assert req(env, "POST", p, t, [1])[0] == 403
     assert req(env, "GET", f"/caps/{cap['id']}/proxy/v1/models", t)[0] == 200   # no body: nothing to check
+
+
+def test_forwards_the_checked_body(env):
+    cap = vault(env, env["up"], "--json-allow", "model=a")
+    c = http.client.HTTPConnection("127.0.0.1", env["port"], timeout=10)
+    c.request("POST", f"/caps/{cap['id']}/proxy/x", body=b'{"model": "expensive", "model": "a"}',
+              headers={"Authorization": f"Bearer {cap['token']}"})
+    assert c.getresponse().status == 200 and json.loads(Upstream.seen[-1]["body"]) == {"model": "a"}
+    assert Upstream.seen[-1]["body"].count("model") == 1
+
+
+def test_http_key_must_be_one_header_safe_line(env):
+    r = subprocess.run([sys.executable, CAPDEL, "vault", "--name", "ml", "--allow", "127.0.0.1:1", "--inject", INJECT,
+                        "--http", "--no-pop"], input=KEY + "\nsecond-line", capture_output=True, text=True, env=env["env"])
+    assert r.returncode != 0 and "printable ASCII" in r.stderr and KEY not in r.stderr
 
 
 def test_narrowing(env):

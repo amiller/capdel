@@ -897,6 +897,7 @@ def secret_proxy(cap, method, path, headers, raw):
         for k, mx in c.get("json_max", {}).items():
             if type(body.get(k)) not in (int, float) or body[k] > mx:
                 raise Denied(f"body field {k!r}={body.get(k)!r} must be a number <= {mx}")
+        raw = json.dumps(body).encode()    # forward what was checked (no duplicate-key ambiguity)
     host, port = c["destinations"][0]
     name, _, val = c["inject"].partition(": ")
     hdrs = {k: v for k, v in headers.items() if k.lower() not in PROXY_DROP and k.lower() != name.lower()}
@@ -1382,6 +1383,8 @@ def cmd_vault(a):
     value = sys.stdin.read().rstrip("\r\n")
     if not value:
         raise SystemExit("no secret read on stdin — pipe it: printf 'sk-...' | capdel vault --name … --allow … --inject …")
+    if a.http and not re.fullmatch(r"[\x20-\x7e]+", value):
+        raise SystemExit("an --http secret goes into a header: it must be one line of printable ASCII")
     cap, token = mint("secret", constraints, a.name, parse_ttl(a.ttl), pop=not a.no_pop)
     vault_store(cap["secret_ref"], value)   # secret_ref == cap['id'] for a root (set in mint)
     print(f"id={cap['id']}\ntoken={token}\nexpires_at={cap['expires_at']}\n"
