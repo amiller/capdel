@@ -854,6 +854,29 @@ def llm_invoke(cap, body):
         raise Denied(f"llm upstream {e.code}: {e.read()[:200].decode(errors='replace')}")
 
 
+def llm_openai(cap, raw, path):
+    # OpenAI-compatible passthrough for an llm cap, so an agent harness can use the cap as its
+    # provider: the holder's token is the apiKey, the broker swaps in CAPDEL_LLM_KEY upstream.
+    import urllib.request
+    c = cap["constraints"]
+    key = os.environ.get("CAPDEL_LLM_KEY")
+    if not key:
+        raise Denied("broker has no CAPDEL_LLM_KEY configured — cannot exercise an llm cap")
+    if path == "models":
+        return None, {"object": "list", "data": [{"id": m, "object": "model"} for m in c["models"]]}
+    body = json.loads(raw)
+    if body.get("model") not in c["models"]:
+        raise Denied(f"model {body.get('model')!r} not in allowed models {c['models']}")
+    if c.get("max_tokens"):
+        for k in ("max_tokens", "max_completion_tokens"):
+            if k in body: body[k] = min(body[k], c["max_tokens"])
+    base = c.get("base_url") or os.environ.get("CAPDEL_LLM_BASE_URL") or "https://api.z.ai/api/coding/paas/v4"
+    req = urllib.request.Request(base.rstrip("/") + "/chat/completions", data=json.dumps(body).encode(),
+                                 headers={"content-type": "application/json", "authorization": f"Bearer {key}"},
+                                 method="POST")
+    return urllib.request.urlopen(req, timeout=c.get("timeout_s", 600)), None
+
+
 def secret_invoke(cap, body):
     # The credential cap (issue #19). The broker holds the key in an encrypted vault and INJECTS
     # it into the outbound bytes AFTER the relay boundary; the holder sends only {op:"connect",
@@ -1013,8 +1036,33 @@ class Handler(BaseHTTPRequestHandler):
     def _owner_ok(self):
         return bool(OWNER_SECRET) and hmac.compare_digest(self._token().encode(), OWNER_SECRET.encode())
 
+    def _openai(self, cid, path, method, raw):
+        import urllib.error
+        try:
+            cap = self._authn(cid, method, raw)
+            if not cap: return self._json(401, {"error": "unknown capability or bad token"})
+            if cap["type"] != "llm": raise Denied("not an llm capability")
+            check_live(cap)
+            resp, obj = llm_openai(cap, raw, path)
+        except Denied as e:
+            audit(event="authn", cap=cid, op=self.path, decision="deny", violated=str(e))
+            return self._json(403, {"error": "denied", "violated": str(e)})
+        except urllib.error.HTTPError as e:
+            return self._json(e.code, {"error": f"llm upstream {e.code}: {e.read()[:500].decode(errors='replace')}"})
+        record_last_used(cap["id"])
+        audit(event="invoke", cap=cap["id"], op="openai/" + path, arg=None if obj else json.loads(raw).get("model"), decision="allow")
+        if obj is not None: return self._json(200, obj)
+        self.send_response(resp.status)
+        self.send_header("Content-Type", resp.headers.get("Content-Type", "application/json"))
+        self.end_headers()
+        with resp:
+            for chunk in iter(lambda: resp.read1(8192), b""):
+                self.wfile.write(chunk); self.wfile.flush()
+
     def do_GET(self):
         path = self.path.split("?", 1)[0]
+        m = re.fullmatch(r"/caps/([\w-]+)/v1/models", path)
+        if m: return self._openai(m.group(1), "models", "GET", b"")
         if path == "/capdel-sign":
             return self._text(SIGN_HELPER)                 # public: the agent-side signer source
         if path == "/_api/version":
@@ -1124,6 +1172,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(403, {"error": "denied", "violated": str(e)})
             except (KeyError, ValueError, TypeError) as e:
                 return self._json(400, {"error": f"bad request: {e!r}"})
+        m = re.fullmatch(r"/caps/([\w-]+)/v1/chat/completions", self.path)
+        if m:
+            n = int(self.headers.get("Content-Length") or 0)
+            return self._openai(m.group(1), "chat", "POST", self.rfile.read(n) if n else b"")
         m = re.fullmatch(r"/caps/([\w-]+)/(invoke|attenuate|escalate)", self.path)
         if not m:
             return self._json(404, {"error": "no such route"})
