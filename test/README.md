@@ -21,7 +21,10 @@ non-zero on any failure, touches only a tempdir (never `~/.capdel`).
 
 Kernel note: exec caps are kernel-confined (Landlock, #23) and the broker fails LOUDLY on
 kernels without it — on such hosts the allowlisted-exec check prints `[SKIP]` with the
-reason instead of failing; the VM tier covers it on a real kernel. Broker self-confinement
+reason instead of failing; the VM tier covers it on a real kernel. On macOS the same caps are
+confined with `sandbox-exec` (Seatbelt) instead — `test/test_seatbelt.py` unit-tests the profile
+generation and dispatch everywhere, and its darwin-only test (`python3 -m pytest -q -m darwin
+test` on the Mac) runs a real child under it. Broker self-confinement
 (#24) is likewise kernel-tier: `test/kernel_broker.py` runs an unconfined and a
 `--self-confinement` broker side by side on the VM and asserts an outside-root read flips
 from leak to kernel-denied.
